@@ -1,0 +1,7 @@
+node_modules
+dist
+queuejump-report
+.env*
+CLAUDE.md
+AGENTS.md
+.playwright-mcp
