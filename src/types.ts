@@ -9,6 +9,7 @@ export interface Flow {
   expect?: (page: Page) => Promise<unknown>
   allowHosts?: string[]
   reads?: RegExp[]
+  ignore?: RegExp[]
   allowWrites?: boolean
   settle?: number
 }
@@ -57,15 +58,18 @@ export interface Finding {
   attempts: number
   difference: Difference
   reason: string
+  expected?: Buffer
   screenshot?: Buffer
 }
 
 export interface Result {
   flow: string
   browser: string
+  settle: number
   requests: RequestInfo[]
   schedules: number
   skipped: { schedule: Schedule; why: "cancelled" | "blocked" }[]
+  blockedWrites: string[]
   findings: Finding[]
   milliseconds: number
 }

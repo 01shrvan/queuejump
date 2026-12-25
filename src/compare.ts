@@ -41,10 +41,25 @@ export function compare(
   const relevant = (lines: string[]) => lines.filter((line) => !noise.has(template(line)))
   const missing = relevant(subtract(all(expected), all(actual)))
   const extra = relevant(subtract(all(actual), all(expected)))
+  if (missing.length === 0 && extra.length === 0) {
+    const order = (snapshot: Snapshot) => relevant(all(snapshot)).join("\n")
+    if (order(actual) === order(expected)) return { missing, extra, stale: [] }
+    const moved = "the same text in a different order"
+    return { missing, extra: [moved], stale: earlier.some((snapshot) => order(snapshot) === order(actual)) ? [moved] : [] }
+  }
   const old = new Set(earlier.flatMap(all))
   const fromLateReply = (line: string) => line.length >= 4 && lateReply.includes(JSON.stringify(line).slice(1, -1))
   return { missing, extra, stale: extra.filter((line) => old.has(line) || fromLateReply(line)) }
 }
+
+const DETAIL = /^(field \d+|control|image|url) /
+
+export const forPeople = (lines: string[]) => [
+  ...lines.filter((line) => !DETAIL.test(line)),
+  ...lines.filter((line) => DETAIL.test(line)),
+]
+
+export const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`
 
 export const isSame = (difference: Difference) =>
   difference.missing.length === 0 && difference.extra.length === 0

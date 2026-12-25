@@ -1,9 +1,10 @@
 import type { Browser } from "playwright-core"
 import { compare, findNoise, isSame } from "./compare.ts"
-import { QueuejumpError, runFlow, type RunResult } from "./run.ts"
+import { DEFAULT_SETTLE, QueuejumpError, runFlow, type RunResult } from "./run.ts"
 import { planSchedules } from "./schedule.ts"
 import type { Attempt, Finding, Flow, Result, Schedule, Snapshot } from "./types.ts"
 
+const SLOW_SETTLE = 1200
 const NOTHING = { missing: [], extra: [], stale: [] }
 
 export interface Baseline {
@@ -11,16 +12,24 @@ export interface Baseline {
   final: Snapshot
   earlier: Snapshot[]
   noise: Set<string>
+  finals: Snapshot[]
+  widened?: Promise<void>
+}
+
+async function widen(browser: Browser, flow: Flow, baseline: Baseline): Promise<void> {
+  const more = await recordBaseline(browser, flow)
+  baseline.finals.push(...more.finals)
+  baseline.noise = findNoise(baseline.finals)
 }
 
 export async function recordBaseline(browser: Browser, flow: Flow, times = 3): Promise<Baseline> {
-  const runs = await Promise.all(Array.from({ length: times }, () => runFlow(browser, flow, null)))
+  const runs = await Promise.all(Array.from({ length: times }, (_, index) => runFlow(browser, flow, null, index === 0)))
   const failed = runs.find((run) => run.expectFailure)
   if (failed) throw new QueuejumpError(`The flow already fails in normal order: ${failed.expectFailure}`)
   const finals = runs.map((run) => run.snapshots.at(-1)).filter((snapshot) => snapshot !== undefined)
   const final = finals[0]
   if (!final) throw new QueuejumpError("The flow has no steps")
-  return { runs, final, earlier: runs[0]?.snapshots.slice(0, -1) ?? [], noise: findNoise(finals) }
+  return { runs, final, earlier: runs[0]?.snapshots.slice(0, -1) ?? [], noise: findNoise(finals), finals }
 }
 
 export async function attempt(
@@ -33,7 +42,13 @@ export async function attempt(
   if (run.outcome === "blocked") return { outcome: "blocked", difference: NOTHING, reason: "" }
   const actual = run.snapshots.at(-1)
   if (!actual) return { outcome: "blocked", difference: NOTHING, reason: "" }
-  const difference = compare(baseline.final, actual, baseline.noise, baseline.earlier, run.lateReply)
+  const judge = () => compare(baseline.final, actual, baseline.noise, baseline.earlier, run.lateReply)
+  let difference = judge()
+  if (!flow.expect && !isSame(difference)) {
+    baseline.widened ??= widen(browser, flow, baseline)
+    await baseline.widened
+    difference = judge()
+  }
   const screenshot = run.screenshot
   if (run.expectFailure) return { outcome: "broken", difference, reason: `Your rule failed: ${run.expectFailure}`, screenshot }
   if (flow.expect || isSame(difference)) {
@@ -45,14 +60,22 @@ export async function attempt(
   return { outcome: "changed", difference, reason: "The page ended up different, but not clearly wrong", screenshot }
 }
 
-export async function check(browser: Browser, flow: Flow, confirmations = 3): Promise<Result> {
-  const started = Date.now()
+async function prepare(browser: Browser, flow: Flow) {
   const baseline = await recordBaseline(browser, flow)
   const [first, ...others] = baseline.runs
   const requests = (first?.requests ?? []).filter((request) =>
     others.every((run) => run.requests.some((other) => other.key === request.key)),
   )
-  const schedules = planSchedules(requests, flow.steps.length)
+  return { flow, baseline, first, requests, schedules: planSchedules(requests, flow.steps.length) }
+}
+
+export async function check(browser: Browser, input: Flow, confirmations = 3): Promise<Result> {
+  const started = Date.now()
+  let prepared = await prepare(browser, input)
+  if (prepared.schedules.length === 0 && input.settle === undefined && input.steps.length > 1) {
+    prepared = await prepare(browser, { ...input, settle: SLOW_SETTLE })
+  }
+  const { flow, baseline, first, requests, schedules } = prepared
   const skipped: Result["skipped"] = []
   const findings: Finding[] = []
 
@@ -77,6 +100,7 @@ export async function check(browser: Browser, flow: Flow, confirmations = 3): Pr
       attempts: confirmations,
       difference: initial.difference,
       reason: initial.reason,
+      expected: first?.screenshot,
       screenshot: initial.screenshot,
     })
   }
@@ -84,9 +108,11 @@ export async function check(browser: Browser, flow: Flow, confirmations = 3): Pr
   return {
     flow: flow.name,
     browser: browser.version(),
+    settle: flow.settle ?? DEFAULT_SETTLE,
     requests,
     schedules: schedules.length,
     skipped,
+    blockedWrites: first?.blockedWrites ?? [],
     findings,
     milliseconds: Date.now() - started,
   }

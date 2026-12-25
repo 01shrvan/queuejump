@@ -30,8 +30,9 @@ async function main(args: string[]): Promise<number> {
       console.log(describe(result, await writeReport(result, "queuejump-report")))
       return result.findings.some((finding) => finding.verdict === "bug") ? 1 : 0
     }
-    const saved = JSON.parse(await readFile(first, "utf8")) as { schedule: Schedule }
-    const replayed = await attempt(browser, flow, await recordBaseline(browser, flow), saved.schedule)
+    const saved = JSON.parse(await readFile(first, "utf8")) as { schedule: Schedule; settle?: number }
+    const same = { ...flow, settle: saved.settle ?? flow.settle }
+    const replayed = await attempt(browser, same, await recordBaseline(browser, same), saved.schedule)
     if (replayed.outcome === "broken") {
       console.log([`STILL BROKEN  ${flow.name}`, `  ${replayed.reason}`, ...details(replayed.difference)].join("\n"))
       return 1

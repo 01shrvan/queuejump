@@ -4,6 +4,8 @@ import type { Flow, RequestInfo, Schedule, Snapshot } from "./types.ts"
 const LOCAL = new Set(["localhost", "127.0.0.1", "[::1]"])
 const SAFE = new Set(["GET", "HEAD", "OPTIONS"])
 
+export const DEFAULT_SETTLE = 300
+
 export class QueuejumpError extends Error {}
 
 interface Held {
@@ -23,6 +25,7 @@ export interface RunResult {
   outcome: "finished" | "cancelled" | "blocked"
   expectFailure: string | null
   lateReply: string
+  blockedWrites: string[]
   screenshot?: Buffer
 }
 
@@ -35,8 +38,16 @@ export async function takeSnapshot(page: Page): Promise<Snapshot> {
       const label = field.getAttribute("aria-label") ?? field.name ?? field.id ?? ""
       return [`field ${index} ${label} = ${checked ? field.checked : field.value}`]
     })
+    const visible = (element: Element) => element.getClientRects().length > 0
+    const controls = [...document.querySelectorAll("button, input, select, textarea")].filter(visible).map((element) => {
+      const control = element as HTMLInputElement
+      const button = control.tagName === "BUTTON" || ["button", "submit"].includes(control.type)
+      const label = control.getAttribute("aria-label") ?? (button ? control.innerText || control.value : control.name || control.id)
+      return `control ${label.trim()} ${control.matches(":disabled") ? "off" : "on"}`
+    })
+    const images = [...document.images].filter(visible).map((image) => `image ${image.alt} ${image.currentSrc.split("?")[0]?.slice(0, 200)}`)
     const text = document.body.innerText.split("\n").map((line) => line.trim()).filter(Boolean)
-    return { url: location.href, lines: [...fields, ...text] }
+    return { url: location.href, lines: [...fields, ...controls, ...images, ...text] }
   })
 }
 
@@ -52,7 +63,7 @@ export async function runFlow(
   const page = await context.newPage()
   page.setDefaultTimeout(5000)
   page.setDefaultNavigationTimeout(30000)
-  const quiet = flow.settle ?? 300
+  const quiet = flow.settle ?? DEFAULT_SETTLE
   const requests: RequestInfo[] = []
   const seen = new Map<string, number>()
   const aborted = new Set<Request>()
@@ -65,6 +76,13 @@ export async function runFlow(
   let cancelled = false
   let problem: QueuejumpError | null = null
   const held: Held[] = []
+  const blockedWrites = new Set<string>()
+  const explain = (error: unknown) => {
+    if (problem) return problem
+    if (blockedWrites.size === 0) return error
+    const message = error instanceof Error ? error.message : String(error)
+    return new QueuejumpError(`${message}\nThese were blocked before they were sent, which may be why: ${[...blockedWrites].join(", ")}. Set allowWrites if the flow needs them.`)
+  }
 
   page.on("requestfailed", (request) => aborted.add(request))
 
@@ -87,17 +105,19 @@ export async function runFlow(
       problem = new QueuejumpError(`${url.hostname} is not allowed. Add it to allowHosts if you have permission to test it.`)
       return route.abort()
     }
+    if ((flow.ignore ?? []).some((pattern) => pattern.test(request.url()))) return route.abort()
     const readOnly = SAFE.has(method) || (flow.reads ?? []).some((pattern) => pattern.test(request.url()))
     if (!readOnly && !flow.allowWrites) {
+      blockedWrites.add(`${method} ${url.origin}${url.pathname}`)
       if (step >= 0 && ["fetch", "xhr"].includes(request.resourceType())) {
-        problem = new QueuejumpError(`Blocked ${method} ${url.origin}${url.pathname} before it was sent. Set allowWrites, or list it in reads if it only reads data.`)
+        problem = new QueuejumpError(`Blocked ${method} ${url.origin}${url.pathname} before it was sent. Set allowWrites, list it in reads if it only reads data, or in ignore if it is not needed, such as analytics.`)
       }
       return route.abort()
     }
     if (step < 0 || !["fetch", "xhr"].includes(request.resourceType())) return route.continue()
 
     lastActivity = Date.now()
-    const identity = `${step} ${method} ${request.url()} ${request.postData() ?? ""}`
+    const identity = `${step} ${signature(request)}`
     const occurrence = (seen.get(identity) ?? 0) + 1
     seen.set(identity, occurrence)
     const key = `${identity} #${occurrence}`
@@ -146,6 +166,7 @@ export async function runFlow(
     outcome,
     expectFailure,
     lateReply,
+    blockedWrites: [...blockedWrites],
     screenshot: capture ? await page.screenshot() : undefined,
   })
 
@@ -153,7 +174,7 @@ export async function runFlow(
     try {
       await flow.start(page)
     } catch (error) {
-      throw problem ?? error
+      throw explain(error)
     }
     await page.waitForLoadState("networkidle", { timeout: 5000 }).catch(() => undefined)
     if (problem) throw problem
@@ -166,7 +187,7 @@ export async function runFlow(
       } catch (error) {
         if (problem) throw problem
         if (held.length > 0) return await finish("blocked")
-        throw error
+        throw explain(error)
       }
       await settle()
       if (schedule?.afterStep === index) {
