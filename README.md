@@ -8,17 +8,8 @@ queuejump runs your steps in a real browser, holds back one reply until a later 
 
 ## Try it
 
-Not on npm yet. For now, pack it from this repo:
-
 ```sh
-pnpm install
-pnpm pack
-```
-
-Then, in your own project:
-
-```sh
-pnpm add -D ../queuejump/queuejump-0.1.0.tgz
+pnpm add -D queuejump
 ```
 
 You need Node 22.18 or newer, and Chrome or Playwright's Chromium.
