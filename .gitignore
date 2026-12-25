@@ -5,3 +5,6 @@ queuejump-report
 CLAUDE.md
 AGENTS.md
 .playwright-mcp
+test-results
+playwright-report
+*.tgz
